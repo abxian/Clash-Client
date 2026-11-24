@@ -124,7 +124,12 @@ actor ShenxianyunTelemetryReporter {
                 await scheduler.cancelInFlight()
                 return
             }
-            if case let .server(server) = error, [401, 403].contains(server.statusCode) {
+            if case let .server(server) = error,
+               await client.rememberDeviceRestriction(server, expectedDeviceToken: token) {
+                guard generation == expected, !Task.isCancelled, scope?() == startedScope else {
+                    await scheduler.cancelInFlight()
+                    return
+                }
                 UserDefaults(suiteName: ShenxianyunProfile.appGroup)?.set(
                     "提取码或设备授权已失效、受限，请重新导入或检查额度", forKey: "shenxianyun.connection_error")
                 stopDenied?()

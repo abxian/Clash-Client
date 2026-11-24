@@ -219,9 +219,38 @@ public actor ShenxianyunClient {
 
     // MARK: - Authoritative renewal / quota / file migration state
 
+    private static let confirmedRestrictions: Set<String> = [
+        "expired", "traffic_limit", "code_disabled", "invalid_code"
+    ]
+
+    public func rememberDeviceRestriction(_ error: ShenxianyunServerError, expectedDeviceToken: String) -> Bool {
+        guard let activation = state.activation, activation.deviceToken == expectedDeviceToken,
+              state.accessCode == activation.code, let reason = error.confirmedDeviceRestriction else { return false }
+        state.restriction = AccessRestriction(code: activation.code, reason: reason)
+        return true
+    }
+
     public func accessRestriction() -> AccessRestriction? {
-        guard state.restriction?.code == state.accessCode else { return nil }
-        return state.restriction
+        guard let restriction = state.restriction, restriction.code == state.accessCode,
+              Self.confirmedRestrictions.contains(restriction.reason) ||
+                ["device_limit", "bound_limit", "credential_rejected"].contains(restriction.reason) else { return nil }
+        return restriction
+    }
+
+    public func canConnectUsingSavedConfiguration(now: Date = Date()) -> Bool {
+        guard let code = state.accessCode, accessRestriction() == nil else { return false }
+        let recovery = state.recovery.flatMap { $0.code == code ? $0.expiresAt : nil }
+        let activation = state.activation.flatMap { $0.code == code ? $0.expiresAt : nil }
+        guard let expiry = activation ?? recovery else { return false }
+        let value = expiry.trimmingCharacters(in: .whitespacesAndNewlines)
+        if value.isEmpty || value == "null" { return true }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.timeZone = TimeZone(identifier: "Asia/Shanghai")
+        formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        let timestamp = String(value.prefix(19)).replacingOccurrences(of: "T", with: " ")
+        guard let expiresAt = formatter.date(from: timestamp) else { return false }
+        return now < expiresAt
     }
 
     public func checkSubscriptionState() async throws -> SubscriptionRecoverySnapshot {
@@ -235,7 +264,7 @@ public actor ShenxianyunClient {
         catch let error as ShenxianyunError {
             if case let .server(server) = error, [403, 404].contains(server.statusCode),
                let reason = server.code,
-               ["expired", "traffic_limit", "code_disabled", "unavailable", "invalid_code"].contains(reason) {
+               Self.confirmedRestrictions.contains(reason) {
                 state.restriction = AccessRestriction(code: code, reason: reason)
             }
             throw error

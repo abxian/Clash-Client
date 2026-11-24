@@ -70,6 +70,23 @@ final class SubscriptionRecoveryTests: XCTestCase {
         catch let error as ShenxianyunError { XCTAssertEqual(error, .rateLimited(retryAfter: 90)) }
         let restriction = await client.accessRestriction(); XCTAssertNil(restriction)
     }
+    func testTemporaryUnavailableKeepsValidSavedConfiguration() async throws {
+        let (http, store, client) = setup()
+        valid(http)
+        let snapshot = try await client.checkSubscriptionState()
+        try await client.acknowledgeSubscriptionState(snapshot)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let state = ShenxianyunState(store: store)
+        state.restriction = AccessRestriction(code: "fixture", reason: "unavailable")
+        http.stub("/api/update-state/fixture", .init(status: 404, json: ["ok": false, "code": "unavailable"]))
+        do { _ = try await client.checkSubscriptionState(); XCTFail() } catch {}
+        let cached = await client.canConnectUsingSavedConfiguration(now: now)
+        XCTAssertTrue(cached)
+        http.stub("/api/update-state/fixture", .init(status: 404, json: ["ok": false, "code": "code_disabled"]))
+        do { _ = try await client.checkSubscriptionState(); XCTFail() } catch {}
+        let blocked = await client.canConnectUsingSavedConfiguration(now: now)
+        XCTAssertFalse(blocked)
+    }
     func testDisabledIsNotRenewable() async throws {
         let (http, _, client) = setup()
         http.stub("/api/update-state/fixture", .init(status: 404, json: ["ok": false, "code": "code_disabled", "message": "已停用"]))

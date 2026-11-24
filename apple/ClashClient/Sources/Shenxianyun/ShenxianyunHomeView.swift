@@ -158,6 +158,15 @@ struct ShenxianyunHomeView: View {
                     .foregroundStyle(SXYTheme.textMuted)
                     .padding(.top, 10)
             }
+            if accessCode != nil {
+                SXYActionRow(
+                    icon: "arrow.clockwise",
+                    title: "更新配置",
+                    subtitle: "刷新当前提取码的配置",
+                    isBusy: isWorking, action: updateNodes)
+                    .disabled(isWorking || isStarting || isTransitioning)
+                    .padding(.horizontal, 28).padding(.top, 12)
+            }
             if !isConnected, let restriction = session.restriction, restriction.renewable,
                ShenxianyunProfile.paymentEntryEnabled {
                 Button("续费提取码", action: openPayment)
@@ -230,12 +239,6 @@ struct ShenxianyunHomeView: View {
             SXYActionRow(
                 icon: "point.3.connected.trianglepath.dotted",
                 title: "选择节点", trailing: .chevron, action: { showsNodes = true })
-
-            SXYActionRow(
-                icon: "arrow.clockwise",
-                title: "更新节点",
-                subtitle: "刷新当前提取码的节点信息",
-                isBusy: isWorking, action: updateNodes)
 
             // 购买入口受 profile 开关控制。App Store 审核指南 3.1.3(f) 禁止
             // 「calls to action for purchase outside of the app」，跳转支付页正属此类，
@@ -322,7 +325,7 @@ struct ShenxianyunHomeView: View {
         Task { @MainActor in
             defer { isStarting = false }
             notice = nil
-            if let pending = session.recoveryTask { _ = await pending.value }
+            if isWorking, let pending = session.recoveryTask { _ = await pending.value }
             if isConnected { await vpn.stop(); return }
             let code = inputCode.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !code.isEmpty else { notice = "请输入提取码"; return }
@@ -334,9 +337,17 @@ struct ShenxianyunHomeView: View {
                 guard let profile = profiles.profiles.first(where: { $0.id == installedProfileID }) else {
                     notice = "订阅配置不可用，请重新输入提取码"; return
                 }
-                guard await profiles.selectAndWait(profile),
-                      await checkRecovery(force: true, starting: true) else { return }
-                if !(await profiles.connectFromHome(profile)) {
+                guard await profiles.selectAndWait(profile) else {
+                    notice = "当前配置无法加载，请更新配置后重试"
+                    return
+                }
+                if !(await client.canConnectUsingSavedConfiguration()) {
+                    guard await checkRecovery(force: true, starting: true) else { return }
+                }
+                if await profiles.connectFromHome(profile) {
+                    session.nextCheck = .distantPast
+                    Task { _ = await checkRecovery() }
+                } else {
                     notice = "连接未成功，请检查网络或系统 VPN 授权后重试"
                 }
             } catch {
@@ -377,10 +388,15 @@ struct ShenxianyunHomeView: View {
 
     private func updateNodes() {
         guard !isWorking, !isStarting, !showsImport, !isTransitioning else { return }
+        guard profiles.activeProfileID == installedProfileID else {
+            notice = "当前使用其他配置，请切回提取码配置后再更新"
+            return
+        }
         Task { @MainActor in
+            notice = nil
             let success = await checkRecovery(force: true, manual: true)
-            if success { notice = "节点已更新" }
-            else if notice == nil { notice = "更新失败，已保留原配置，请稍后重试" }
+            if success, notice == nil { notice = "配置已更新" }
+            else if !success, notice == nil { notice = "更新失败，已保留原配置，请稍后重试" }
         }
     }
 
@@ -400,7 +416,7 @@ struct ShenxianyunHomeView: View {
             defer { session.recoveryTask = nil }
             do {
                 let snapshot = try await client.checkSubscriptionState()
-                guard await client.isCurrent(snapshot), installedProfileID == profileID,
+                guard (!isStarting || starting), await client.isCurrent(snapshot), installedProfileID == profileID,
                       let profile = profiles.profiles.first(where: { $0.id == profileID }),
                       profiles.activeProfileID == profileID else { return false }
                 if snapshot.needsRefresh || force {
@@ -416,6 +432,7 @@ struct ShenxianyunHomeView: View {
                     guard await client.isCurrent(snapshot), installedProfileID == profileID else { return false }
                     guard let outcome else { notice = "更新尚未完成，已保留当前配置"; throw SXYImportError.installFailed }
                     if case .failed = outcome { notice = "更新失败，已保留原配置，请稍后重试"; throw SXYImportError.installFailed }
+                    if manual, outcome == .unchanged { notice = "配置已是最新" }
                 }
                 try await client.acknowledgeSubscriptionState(snapshot)
                 session.restriction = nil

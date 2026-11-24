@@ -20,6 +20,14 @@ public struct ShenxianyunServerError: Error, Equatable, Sendable {
     public var ticketExpired: Bool { statusCode == 410 }
     /// 设备凭据无效——需要重新激活。
     public var deviceCredentialInvalid: Bool { statusCode == 401 }
+
+    public var confirmedDeviceRestriction: String? {
+        if statusCode == 401, message == "device credential required" { return "credential_rejected" }
+        guard statusCode == 403, let code,
+              ["device_limit", "bound_limit", "traffic_limit", "expired", "code_disabled", "invalid_code"].contains(code)
+        else { return nil }
+        return code
+    }
 }
 
 public enum ShenxianyunError: Error, Sendable {
