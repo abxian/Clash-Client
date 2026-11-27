@@ -13,6 +13,11 @@ public actor ShenxianyunClient {
     private let state: ShenxianyunState
     private let bootstrapAPI: URL
     private let platform: String
+    private static let alternateAPI = URL(string: "https://sxy-api.52nm.de:5443")!
+    private static let discoveryURLs = [
+        URL(string: "https://sxy.52nm.de:5443/endpoints.json")!,
+        URL(string: "https://raw.githubusercontent.com/abxian/shenxianyun-config/main/endpoints.json")!,
+    ]
 
     public init(
         http: ShenxianyunHTTPClient = URLSession.shared,
@@ -33,8 +38,9 @@ public actor ShenxianyunClient {
         // Keep the compiled bootstrap as a recovery path when all cached endpoints die.
         // Isolated QA must never consume a production cache or an earlier fixture port.
         if DevelopmentBootstrap.isolated { return [bootstrapAPI] }
-        var bases = state.cachedEndpoints?.apiBases ?? []
+        var bases = (state.cachedEndpoints?.apiBases ?? []).filter(Self.secureBase)
         if !bases.contains(bootstrapAPI) { bases.append(bootstrapAPI) }
+        if !bases.contains(Self.alternateAPI) { bases.append(Self.alternateAPI) }
         return bases
     }
 
@@ -42,17 +48,46 @@ public actor ShenxianyunClient {
     /// 拿不到就继续用缓存或引导地址，不能因此把整个导入流程挡住。
     @discardableResult
     public func refreshEndpoints() async -> ShenxianyunEndpoints? {
-        do {
-            let response = try await transport.sendWithFailover(
-                bases: currentBases(), path: "/api/endpoints")
-            guard (200..<300).contains(response.status) else { return nil }
-            let endpoints = try JSONDecoder().decode(
-                ShenxianyunEndpoints.self, from: response.body)
+        let discovery = APITransport(http: transport.http, timeout: 5, platform: platform)
+        if let response = try? await discovery.sendWithFailover(
+            bases: currentBases(), path: "/api/endpoints"
+        ), let endpoints = Self.decodeDiscovery(response), !Task.isCancelled {
             state.cachedEndpoints = endpoints
             return endpoints
-        } catch {
+        }
+        guard !DevelopmentBootstrap.isolated, !Task.isCancelled else { return nil }
+        let replacement: ShenxianyunEndpoints? = await withTaskGroup(of: ShenxianyunEndpoints?.self) { group in
+            for url in Self.discoveryURLs {
+                group.addTask {
+                    guard let response = try? await discovery.send(base: url, path: url.path) else { return nil }
+                    return Self.decodeDiscovery(response)
+                }
+            }
+            for await endpoints in group {
+                if let endpoints {
+                    group.cancelAll()
+                    return endpoints
+                }
+            }
             return nil
         }
+        guard let replacement, !Task.isCancelled else { return nil }
+        state.cachedEndpoints = replacement
+        return replacement
+    }
+
+    private static func secureBase(_ url: URL) -> Bool {
+        url.scheme == "https" && url.host != nil && url.user == nil && url.password == nil
+            && url.query == nil && url.fragment == nil
+    }
+
+    private static func decodeDiscovery(_ response: RawResponse) -> ShenxianyunEndpoints? {
+        guard (200..<300).contains(response.status),
+              let value = try? JSONDecoder().decode(ShenxianyunEndpoints.self, from: response.body)
+        else { return nil }
+        if DevelopmentBootstrap.isolated { return value }
+        guard value.apiBases.contains(where: secureBase), secureBase(value.subBase) else { return nil }
+        return value
     }
 
     public func endpoints() -> ShenxianyunEndpoints {
@@ -142,6 +177,20 @@ public actor ShenxianyunClient {
         if let activation = state.activation { return activation.subscriptionURL }
         guard let code = state.accessCode else { return nil }
         return subscriptionURL(for: code)
+    }
+
+    /// Use the discovered subscription origin while retaining the saved device URL and profile identity.
+    public func relocatedManagedSubscriptionURL(original: URL) -> URL? {
+        guard !DevelopmentBootstrap.isolated,
+              let saved = state.activation?.subscriptionURL, original == saved,
+              let replacement = state.cachedEndpoints?.subBase, Self.secureBase(replacement),
+              var components = URLComponents(url: saved, resolvingAgainstBaseURL: false),
+              components.path.hasPrefix("/managed-sub/"), components.user == nil, components.password == nil
+        else { return nil }
+        components.scheme = replacement.scheme
+        components.host = replacement.host
+        components.port = replacement.port
+        return components.url.flatMap { $0 == saved ? nil : $0 }
     }
 
     // MARK: - 契约 E：遥测
@@ -257,7 +306,31 @@ public actor ShenxianyunClient {
         guard let code = state.accessCode else { throw ShenxianyunError.notActivated }
         let token = state.activation?.deviceToken
         let escaped = code.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~")))!
-        let response = try await transport.sendWithFailover(bases: currentBases(), path: "/api/update-state/" + escaped)
+        let path = "/api/update-state/" + escaped
+        let known = currentBases()
+        let first: RawResponse?
+        do {
+            first = try await transport.sendWithFailover(bases: known, path: path)
+        } catch let error as ShenxianyunError {
+            guard case .allEndpointsFailed = error else { throw error }
+            first = nil
+        }
+        let response: RawResponse
+        if let first, first.status < 500 || first.retryAfter != nil {
+            response = first
+        } else {
+            await refreshEndpoints()
+            try Task.checkCancellation()
+            guard state.accessCode == code, state.activation?.deviceToken == token else { throw CancellationError() }
+            let discovered = currentBases().filter { !known.contains($0) }
+            if !discovered.isEmpty {
+                response = try await transport.sendWithFailover(bases: discovered, path: path)
+            } else if let first {
+                response = first
+            } else {
+                throw ShenxianyunError.allEndpointsFailed(underlying: URLError(.cannotConnectToHost))
+            }
+        }
         try Task.checkCancellation()
         guard state.accessCode == code, state.activation?.deviceToken == token else { throw CancellationError() }
         do { _ = try transport.decodeEnvelope(response) }

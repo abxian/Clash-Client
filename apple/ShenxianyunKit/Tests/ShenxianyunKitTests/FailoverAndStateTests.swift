@@ -3,6 +3,34 @@ import XCTest
 @testable import ShenxianyunKit
 
 final class FailoverTests: XCTestCase {
+    func testRunningClientRediscoversNewHostAndKeepsExistingManagedCredential() async throws {
+        let http = StubHTTPClient()
+        let store = InMemoryStore()
+        let state = ShenxianyunState(store: store)
+        let saved = URL(string: "https://api.sxnn.de:5443/managed-sub/device-fixture?format=clash")!
+        let replacement = "https://replacement.example"
+        state.accessCode = "fixture-code"
+        state.activation = ShenxianyunActivation(code: "fixture-code", expiresAt: "",
+            deviceToken: "fixture-token", subscriptionURL: saved, deviceID: "fixture", limitMode: nil)
+        for host in ["api.sxnn.de", "sxy-api.52nm.de", "sxy.52nm.de"] { http.failHost(host) }
+        var endpoints = StubHTTPClient.productionEndpointsJSON
+        endpoints["api_bases"] = [replacement, "http://legacy.example"]
+        endpoints["sub_base"] = replacement
+        http.stub("/abxian/shenxianyun-config/main/endpoints.json", .init(json: endpoints))
+        http.stub("/api/update-state/fixture-code", .init(json: ["ok": true, "update_version": 2]))
+
+        let client = ShenxianyunClient(http: http, store: store)
+        let snapshot = try await client.checkSubscriptionState()
+        XCTAssertEqual(snapshot.record.version, 2)
+        XCTAssertEqual(http.request(forPath: "/api/update-state/fixture-code")?.url?.host, "replacement.example")
+        let routed = await client.relocatedManagedSubscriptionURL(original: saved)
+        XCTAssertEqual(routed?.absoluteString, replacement + "/managed-sub/device-fixture?format=clash")
+        let activation = await client.savedActivation()
+        XCTAssertEqual(activation?.deviceToken, "fixture-token")
+        XCTAssertEqual(activation?.subscriptionURL, saved)
+        XCTAssertFalse(http.recordedHosts().contains("legacy.example"))
+    }
+
     func testDeadCachedEndpointFallsBackToBootstrap() async throws {
         let http = StubHTTPClient()
         let store = InMemoryStore()

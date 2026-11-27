@@ -71,7 +71,8 @@ struct ShenxianyunHomeView: View {
             compactLayout
         }
         .sheet(isPresented: $showsImport) {
-            ShenxianyunImportView(client: client, onImported: handleImported)
+            ShenxianyunImportView(client: client, onImported: handleImported, onOtherImported: handleOtherImported,
+                                  canSelectOther: !isConnected && !isTransitioning)
                 .shenxianyunLight()
         }
         .onChange(of: showsImport) { visible in
@@ -320,6 +321,15 @@ struct ShenxianyunHomeView: View {
             return
         }
         guard !isWorking, !isStarting, !isTransitioning else { return }
+        if let selected = profiles.profiles.first(where: { $0.id == profiles.activeProfileID }),
+           selected.id != installedProfileID, selected.id != LocalDefaultProfileProvisioner.profileID {
+            isStarting = true
+            Task { @MainActor in
+                defer { isStarting = false }
+                notice = await profiles.connectFromHome(selected) ? nil : "当前配置无法连接，请检查订阅或节点"
+            }
+            return
+        }
         guard accessCode != nil else { showsImport = true; return }
         isStarting = true
         Task { @MainActor in
@@ -386,6 +396,31 @@ struct ShenxianyunHomeView: View {
         notice = nil
     }
 
+    @MainActor
+    private func handleOtherImported(_ url: URL, _ select: Bool) async throws {
+        guard !DevelopmentBootstrap.isolated, !isWorking, profiles.busyProfileID == nil else {
+            throw SXYOtherImportError.busy
+        }
+        guard !select || (!isConnected && !isTransitioning) else { throw SXYOtherImportError.stopFirst }
+        isWorking = true
+        defer { isWorking = false }
+        let previousID = profiles.activeProfileID
+        let created = try await profiles.quickCreate(.link(url.absoluteString), preservingRouting: true, selectFirst: false)
+        if select {
+            guard !isConnected, !isTransitioning,
+                  let profile = profiles.profiles.first(where: { $0.id == created.id }) else {
+                throw SXYOtherImportError.saved
+            }
+            guard await profiles.selectAndWait(profile), await profiles.connectFromHome(profile) else {
+                if let previous = profiles.profiles.first(where: { $0.id == previousID }) {
+                    _ = await profiles.selectAndWait(previous)
+                }
+                throw SXYOtherImportError.saved
+            }
+        }
+        notice = select ? "已连接第三方订阅" : "已保存，可在设置中切换配置"
+    }
+
     private func updateNodes() {
         guard !isWorking, !isStarting, !showsImport, !isTransitioning else { return }
         guard profiles.activeProfileID == installedProfileID else {
@@ -422,12 +457,15 @@ struct ShenxianyunHomeView: View {
                 if snapshot.needsRefresh || force {
                     // Keep the original managed source and UID; never exchange a
                     // new credential to bypass revocation or file migration.
-                    let activeURL = await client.activeSubscriptionURL()
-                    guard case let .url(source) = profile.source, URL(string: source) == activeURL else {
+                    guard let activeURL = await client.activeSubscriptionURL(),
+                          case let .url(source) = profile.source, URL(string: source) == activeURL else {
                         notice = "当前配置已手动更改，未覆盖本地订阅"; return false
                     }
                     isWorking = true
-                    let outcome = await profiles.syncAwaitingLibrary(profile)
+                    let location = await client.relocatedManagedSubscriptionURL(original: activeURL).map {
+                        (original: activeURL, replacement: $0)
+                    }
+                    let outcome = await profiles.syncAwaitingLibrary(profile, subscriptionLocation: location)
                     isWorking = false
                     guard await client.isCurrent(snapshot), installedProfileID == profileID else { return false }
                     guard let outcome else { notice = "更新尚未完成，已保留当前配置"; throw SXYImportError.installFailed }
@@ -563,6 +601,17 @@ private enum SXYImportError: LocalizedError {
         case .busy: return "当前配置操作尚未完成，请稍后重试"
         case .stopFirst: return "请先断开连接，再切换提取码"
         case .installFailed: return "订阅未能安装或设为当前配置，原提取码已保留"
+        }
+    }
+}
+
+enum SXYOtherImportError: LocalizedError {
+    case busy, stopFirst, saved
+    var errorDescription: String? {
+        switch self {
+        case .busy: return "当前配置操作尚未完成，请稍后重试"
+        case .stopFirst: return "请先断开连接，再使用第三方订阅"
+        case .saved: return "订阅已保存，可在设置中选择。"
         }
     }
 }

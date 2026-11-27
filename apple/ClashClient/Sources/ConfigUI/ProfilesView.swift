@@ -3032,7 +3032,8 @@ final class ProfilesViewModel: ObservableObject {
      
      
     @discardableResult
-    func quickCreate(_ input: ProfileQuickAddInput, nodesOnly: Bool = false, preservingRouting: Bool = false) async throws -> ProfileQuickAddOutcome {
+    func quickCreate(_ input: ProfileQuickAddInput, nodesOnly: Bool = false, preservingRouting: Bool = false,
+                     selectFirst: Bool = true) async throws -> ProfileQuickAddOutcome {
 
 
          
@@ -3049,7 +3050,7 @@ final class ProfilesViewModel: ObservableObject {
          
          
          
-        if !created.hadUserProfile, let profile = profiles.first(where: { $0.id == created.id }) {
+        if selectFirst, !created.hadUserProfile, let profile = profiles.first(where: { $0.id == created.id }) {
             _ = await selectAndWait(profile)
         }
         return ProfileQuickAddOutcome(id: created.id, isFirstUserProfile: !created.hadUserProfile,
@@ -3909,7 +3910,8 @@ final class ProfilesViewModel: ObservableObject {
     @discardableResult
     func refreshConfigurationSource(_ id: String, replaceEditedRules: Bool = false,
                                     expectedVersion: String? = nil,
-                                    restagingConfigurationInUse: Bool = true) async throws -> ConfigurationSourceRefreshResult {
+                                    restagingConfigurationInUse: Bool = true,
+                                    subscriptionLocation: (original: URL, replacement: URL)? = nil) async throws -> ConfigurationSourceRefreshResult {
         await settleLibraryHousekeeping()
         guard !changingConfigurationLibrary else { throw ConfigurationLibraryError.busy }
         guard let library = configurationLibraryStore else { throw ConfigurationLibraryError.unreadable }
@@ -3923,7 +3925,9 @@ final class ProfilesViewModel: ObservableObject {
         if let expectedVersion, source.version != expectedVersion { throw ConfigurationLibraryError.staleGeneration }
         let fetched: ConfigurationSourcePayload
         do {
-            fetched = try await ConfigurationCenterSourceBridge.fetch(url: url, label: source.label,
+            let requestURL = URL(string: url) == subscriptionLocation?.original
+                ? subscriptionLocation?.replacement.absoluteString ?? url : url
+            fetched = try await ConfigurationCenterSourceBridge.fetch(url: requestURL, label: source.label,
                 credentials: credentials, downloader: downloader)
         } catch {
             ConfigurationSourceRefusals.note(error, sourceID: id, in: runtimeDefaults)
@@ -8035,7 +8039,8 @@ final class ProfilesViewModel: ObservableObject {
      
      
      
-    func refreshConfigurationSources(_ references: [String]) async throws -> ConfigurationSourceRefresh {
+    func refreshConfigurationSources(_ references: [String],
+                                     subscriptionLocation: (original: URL, replacement: URL)? = nil) async throws -> ConfigurationSourceRefresh {
          
          
         let before = (try? configurationLibraryStore?.snapshot()) ?? nil
@@ -8044,7 +8049,7 @@ final class ProfilesViewModel: ObservableObject {
         var outcome = ConfigurationSourceRefresh()
         for reference in references {
             do {
-                try await refreshConfigurationSource(reference)
+                try await refreshConfigurationSource(reference, subscriptionLocation: subscriptionLocation)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -8080,13 +8085,14 @@ final class ProfilesViewModel: ObservableObject {
     }
 
     @discardableResult
-    private func runLibrarySync(_ profile: Profile, references: [String]) async -> SyncOutcome {
+    private func runLibrarySync(_ profile: Profile, references: [String],
+                                subscriptionLocation: (original: URL, replacement: URL)? = nil) async -> SyncOutcome {
          
          
          
         defer { if busyProfileID == profile.id { busyProfileID = nil } }
         do {
-            let outcome = try await refreshConfigurationSources(references)
+            let outcome = try await refreshConfigurationSources(references, subscriptionLocation: subscriptionLocation)
              
              
             load()
@@ -8137,7 +8143,8 @@ final class ProfilesViewModel: ObservableObject {
      
     @MainActor
     @discardableResult
-    func syncAwaitingLibrary(_ profile: Profile) async -> SyncOutcome? {
+    func syncAwaitingLibrary(_ profile: Profile,
+                             subscriptionLocation: (original: URL, replacement: URL)? = nil) async -> SyncOutcome? {
          
          
          
@@ -8150,7 +8157,7 @@ final class ProfilesViewModel: ObservableObject {
         busyProfileID = profile.id
         clearFailure()
         statusMessage = .format("Syncing %@…", [profile.label])
-        return await runLibrarySync(profile, references: references)
+        return await runLibrarySync(profile, references: references, subscriptionLocation: subscriptionLocation)
     }
 
      
