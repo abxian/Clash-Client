@@ -55,6 +55,12 @@ struct ShenxianyunHomeView: View {
         vpn.status == "connecting" || vpn.status == "disconnecting"
     }
 
+    private var hasSelectedExternalSubscription: Bool {
+        guard let profile = profiles.profiles.first(where: { $0.id == profiles.activeProfileID }),
+              profile.id != installedProfileID, case .url = profile.source else { return false }
+        return true
+    }
+
     private var statusText: String {
         if DevelopmentBootstrap.uiPreview { return previewConnected ? "页面预览中" : "已停止" }
         switch vpn.status {
@@ -153,17 +159,17 @@ struct ShenxianyunHomeView: View {
                 .padding(.top, 18)
 
             if isConnected { statusRow.padding(.top, 10) }
-            if accessCode != nil {
+            if accessCode != nil && !hasSelectedExternalSubscription {
                 Text(expiresAt.flatMap { $0.isEmpty ? nil : "到期 \($0.prefix(10))" } ?? "到期时间待同步")
                     .font(.system(size: 12))
                     .foregroundStyle(SXYTheme.textMuted)
                     .padding(.top, 10)
             }
-            if accessCode != nil {
+            if accessCode != nil || hasSelectedExternalSubscription {
                 SXYActionRow(
                     icon: "arrow.clockwise",
                     title: "更新配置",
-                    subtitle: "刷新当前提取码的配置",
+                    subtitle: hasSelectedExternalSubscription ? "刷新当前第三方订阅" : "刷新当前提取码的配置",
                     isBusy: isWorking, action: updateNodes)
                     .disabled(isWorking || isStarting || isTransitioning)
                     .padding(.horizontal, 28).padding(.top, 12)
@@ -302,6 +308,7 @@ struct ShenxianyunHomeView: View {
               session.refreshedGeneration != generation,
               !showsImport, savedCode != nil else { return }
         guard profiles.busyProfileID == nil,
+              profiles.activeProfileID == installedProfileID,
               profiles.profiles.contains(where: { $0.id == installedProfileID }) else { return }
         session.refreshedGeneration = generation
         _ = await checkRecovery(force: true)
@@ -424,7 +431,22 @@ struct ShenxianyunHomeView: View {
     private func updateNodes() {
         guard !isWorking, !isStarting, !showsImport, !isTransitioning else { return }
         guard profiles.activeProfileID == installedProfileID else {
-            notice = "当前使用其他配置，请切回提取码配置后再更新"
+            guard let active = profiles.profiles.first(where: { $0.id == profiles.activeProfileID }),
+                  case .url = active.source else {
+                notice = "请选择要更新的订阅"
+                return
+            }
+            isWorking = true
+            Task { @MainActor in
+                defer { isWorking = false }
+                let outcome = await profiles.syncAwaitingLibrary(active)
+                switch outcome {
+                case .changed: notice = "第三方订阅已更新"
+                case .unchanged: notice = "第三方订阅已是最新"
+                case .failed: notice = "更新失败，已保留原配置"
+                case nil: notice = "已提交更新，可在设置中查看结果"
+                }
+            }
             return
         }
         Task { @MainActor in
@@ -439,7 +461,7 @@ struct ShenxianyunHomeView: View {
     private func checkRecovery(force: Bool = false, starting: Bool = false, manual: Bool = false) async -> Bool {
         if let pending = session.recoveryTask { return await pending.value }
         guard !showsImport, !isWorking, (!isStarting || starting), profiles.busyProfileID == nil,
-              accessCode != nil else { return false }
+              accessCode != nil, profiles.activeProfileID == installedProfileID else { return false }
         guard Date() >= session.retryNotBefore else {
             if starting || manual { notice = "服务器繁忙，请稍后再试" }
             return false
