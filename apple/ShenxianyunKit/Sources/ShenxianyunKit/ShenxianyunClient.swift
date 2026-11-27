@@ -179,18 +179,28 @@ public actor ShenxianyunClient {
         return subscriptionURL(for: code)
     }
 
-    /// Use the discovered subscription origin while retaining the saved device URL and profile identity.
-    public func relocatedManagedSubscriptionURL(original: URL) -> URL? {
-        guard !DevelopmentBootstrap.isolated,
-              let saved = state.activation?.subscriptionURL, original == saved,
-              let replacement = state.cachedEndpoints?.subBase, Self.secureBase(replacement),
-              var components = URLComponents(url: saved, resolvingAgainstBaseURL: false),
+    /// Resolve a verified installed subscription without editing its stored source.
+    public func subscriptionDownloadURL(original: URL) -> URL? {
+        if DevelopmentBootstrap.isolated {
+            return original == activeSubscriptionURL() ? original : nil
+        }
+        guard Self.secureBase(original) || state.activation?.subscriptionURL == original,
+              var components = URLComponents(url: original, resolvingAgainstBaseURL: false) else { return nil }
+        guard let activation = state.activation else {
+            // Older compatibility-mode imports used their code in the URL.
+            guard let code = state.accessCode, components.query == nil else { return nil }
+            components.path = ""
+            guard components.url?.appendingPathComponent("sub").appendingPathComponent(code) == original else { return nil }
+            return subscriptionURL(for: code)
+        }
+        guard activation.subscriptionURL == original else { return nil }
+        guard let replacement = state.cachedEndpoints?.subBase, Self.secureBase(replacement),
               components.path.hasPrefix("/managed-sub/"), components.user == nil, components.password == nil
-        else { return nil }
+        else { return original }
         components.scheme = replacement.scheme
         components.host = replacement.host
         components.port = replacement.port
-        return components.url.flatMap { $0 == saved ? nil : $0 }
+        return components.url
     }
 
     // MARK: - 契约 E：遥测

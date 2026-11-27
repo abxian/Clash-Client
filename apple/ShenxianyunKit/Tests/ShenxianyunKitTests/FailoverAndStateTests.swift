@@ -23,12 +23,26 @@ final class FailoverTests: XCTestCase {
         let snapshot = try await client.checkSubscriptionState()
         XCTAssertEqual(snapshot.record.version, 2)
         XCTAssertEqual(http.request(forPath: "/api/update-state/fixture-code")?.url?.host, "replacement.example")
-        let routed = await client.relocatedManagedSubscriptionURL(original: saved)
+        let routed = await client.subscriptionDownloadURL(original: saved)
         XCTAssertEqual(routed?.absoluteString, replacement + "/managed-sub/device-fixture?format=clash")
         let activation = await client.savedActivation()
         XCTAssertEqual(activation?.deviceToken, "fixture-token")
         XCTAssertEqual(activation?.subscriptionURL, saved)
         XCTAssertFalse(http.recordedHosts().contains("legacy.example"))
+    }
+
+    func testCompatibilityModeMovesOnlyTheSavedCodeURL() async throws {
+        let store = InMemoryStore()
+        let state = ShenxianyunState(store: store)
+        state.accessCode = "fixture-code"
+        state.cachedEndpoints = .bootstrap(URL(string: "https://replacement.example")!)
+        let client = ShenxianyunClient(http: StubHTTPClient(), store: store)
+        let original = URL(string: "https://old.example/sub/fixture-code")!
+        let manual = URL(string: "https://old.example/sub/some-other-code")!
+        let routed = await client.subscriptionDownloadURL(original: original)
+        let unchanged = await client.subscriptionDownloadURL(original: manual)
+        XCTAssertEqual(routed?.absoluteString, "https://replacement.example/sub/fixture-code")
+        XCTAssertNil(unchanged)
     }
 
     func testDeadCachedEndpointFallsBackToBootstrap() async throws {

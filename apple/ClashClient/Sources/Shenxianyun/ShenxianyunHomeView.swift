@@ -457,14 +457,12 @@ struct ShenxianyunHomeView: View {
                 if snapshot.needsRefresh || force {
                     // Keep the original managed source and UID; never exchange a
                     // new credential to bypass revocation or file migration.
-                    guard let activeURL = await client.activeSubscriptionURL(),
-                          case let .url(source) = profile.source, URL(string: source) == activeURL else {
+                    guard case let .url(source) = profile.source, let original = URL(string: source),
+                          let download = await client.subscriptionDownloadURL(original: original) else {
                         notice = "当前配置已手动更改，未覆盖本地订阅"; return false
                     }
                     isWorking = true
-                    let location = await client.relocatedManagedSubscriptionURL(original: activeURL).map {
-                        (original: activeURL, replacement: $0)
-                    }
+                    let location = original == download ? nil : (original: original, replacement: download)
                     let outcome = await profiles.syncAwaitingLibrary(profile, subscriptionLocation: location)
                     isWorking = false
                     guard await client.isCurrent(snapshot), installedProfileID == profileID else { return false }
