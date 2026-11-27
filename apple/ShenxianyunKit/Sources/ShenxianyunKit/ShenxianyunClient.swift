@@ -14,6 +14,10 @@ public actor ShenxianyunClient {
     private let bootstrapAPI: URL
     private let platform: String
     private static let alternateAPI = URL(string: "https://sxy-api.52nm.de:5443")!
+    private static let distributionURLs = [
+        URL(string: "https://domains.52nm.de:5443/v1/shenxianyun.json")!,
+        URL(string: "https://raw.githubusercontent.com/abxian/domain-config/main/manifests/shenxianyun.json")!,
+    ]
     private static let discoveryURLs = [
         URL(string: "https://sxy.52nm.de:5443/endpoints.json")!,
         URL(string: "https://raw.githubusercontent.com/abxian/shenxianyun-config/main/endpoints.json")!,
@@ -49,6 +53,11 @@ public actor ShenxianyunClient {
     @discardableResult
     public func refreshEndpoints() async -> ShenxianyunEndpoints? {
         let discovery = APITransport(http: transport.http, timeout: 5, platform: platform)
+        if !DevelopmentBootstrap.isolated,
+           let endpoints = await Self.readDiscovery(Self.distributionURLs, using: discovery), !Task.isCancelled {
+            state.cachedEndpoints = endpoints
+            return endpoints
+        }
         if let response = try? await discovery.sendWithFailover(
             bases: currentBases(), path: "/api/endpoints"
         ), let endpoints = Self.decodeDiscovery(response), !Task.isCancelled {
@@ -56,8 +65,15 @@ public actor ShenxianyunClient {
             return endpoints
         }
         guard !DevelopmentBootstrap.isolated, !Task.isCancelled else { return nil }
-        let replacement: ShenxianyunEndpoints? = await withTaskGroup(of: ShenxianyunEndpoints?.self) { group in
-            for url in Self.discoveryURLs {
+        guard let replacement = await Self.readDiscovery(Self.discoveryURLs, using: discovery),
+              !Task.isCancelled else { return nil }
+        state.cachedEndpoints = replacement
+        return replacement
+    }
+
+    private static func readDiscovery(_ urls: [URL], using discovery: APITransport) async -> ShenxianyunEndpoints? {
+        await withTaskGroup(of: ShenxianyunEndpoints?.self) { group in
+            for url in urls {
                 group.addTask {
                     guard let response = try? await discovery.send(base: url, path: url.path) else { return nil }
                     return Self.decodeDiscovery(response)
@@ -71,9 +87,6 @@ public actor ShenxianyunClient {
             }
             return nil
         }
-        guard let replacement, !Task.isCancelled else { return nil }
-        state.cachedEndpoints = replacement
-        return replacement
     }
 
     private static func secureBase(_ url: URL) -> Bool {
